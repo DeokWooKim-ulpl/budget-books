@@ -1,7 +1,7 @@
 /* 가계부 PWA — 공동/개인 공용. 설정은 ./config.js (window.LEDGER_CONFIG) 와 서버 config 액션에서 온다. */
 (function () {
   'use strict';
-  var APP_VERSION = '2026-12-05a';   // 더보기 맨 아래에 보인다. 배포할 때 index.html / sw.js 의 ?v= 와 같이 올린다
+  var APP_VERSION = '2026-12-05b';   // 더보기 맨 아래에 보인다. 배포할 때 index.html / sw.js 의 ?v= 와 같이 올린다
   var CFG = window.LEDGER_CONFIG || {};
   // 같은 도메인에 공동/개인 앱이 함께 올라가므로 저장 키를 경로별로 나눈다
   var NS = 'ledger:' + location.pathname.replace(/[^/]*$/, '') + ':';
@@ -1655,10 +1655,10 @@
     var desc = rows.length === 1 ? (rows[0]['가맹점'] || rec['이름']) + ' ' + won(rows[0]['금액']) : '합계 ' + won(sum);
     var h = '<div class="sheet-back" data-act="sheetclose"></div><div class="sheet" role="dialog" aria-modal="true" aria-label="고정 항목 삭제"><h2>고정 항목을 지울까요?</h2>';
     h += '<div class="sheet-what"><b>' + esc(rec['이름']) + '</b> 매달 ' + won(rec['금액']) + '</div>';
-    h += '<ul class="sheet-notes"><li>' + word + '에 이 항목에서 반영된 거래가 ' + rows.length + '건 있습니다 (' + esc(desc) + '). 같이 지우면 홈의 지출' + (isShared() ? '·정산' : '') + '에서도 빠집니다.</li><li>지난 사이클에 반영된 거래는 어느 쪽을 골라도 그대로 남습니다.</li>';
+    h += '<ul class="sheet-notes"><li>' + word + '에 이 항목에서 반영된 거래가 ' + rows.length + '건 있습니다 (' + esc(desc) + '). 지우면 홈의 지출' + (isShared() ? '·정산' : '') + '에서도 같이 빠집니다.</li><li>지난 사이클에 반영된 거래는 그대로 남습니다.</li>';
     if (settled) h += '<li><span class="warn">이미 정산된 거래' + (rows.length > 1 ? ' ' + settled + '건이 들어 있습니다' : '입니다') + '. 지워도 정산 금액은 다시 계산되지 않습니다.</span></li>';
-    h += '</ul><button type="button" class="btn block danger" data-act="recdelgo" data-v="tx">' + word + '에 반영된 거래 ' + rows.length + '건(' + esc(desc) + ')도 같이 지우기</button>';
-    h += '<button type="button" class="btn block" data-act="recdelgo" data-v="keep">고정 항목만 지우기 (거래는 남김)</button><button type="button" class="btn block sheet-cancel" data-act="sheetclose">취소</button>';
+    h += '</ul><button type="button" class="btn block danger" data-act="recdelgo" data-v="tx">지우기 — ' + word + ' 거래 ' + rows.length + '건(' + esc(desc) + ')도 함께</button>';   // 기본: 고정 항목을 지우면 이번 사이클에 반영된 거래도 같이 지워 홈에 바로 반영한다
+    h += '<button type="button" class="btn block" data-act="recdelgo" data-v="keep">고정 항목만 지우기 (이번 달 거래는 남김)</button><button type="button" class="btn block sheet-cancel" data-act="sheetclose">취소</button>';
     return h + '</div>';
   }
   // 서버에 보내기. 새 서버: shareMove 한 번. 옛 서버(이 액션을 모른다 → 'unknown action'): 거래마다 update, 고정 항목마다 recurringSave 를 차례로 부른다 (요청 하나가 3~5초라 느리지만 결과는 같다)
