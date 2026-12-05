@@ -1,7 +1,7 @@
 /* 가계부 PWA — 공동/개인 공용. 설정은 ./config.js (window.LEDGER_CONFIG) 와 서버 config 액션에서 온다. */
 (function () {
   'use strict';
-  var APP_VERSION = '2026-11-24b';   // 더보기 맨 아래에 보인다. 배포할 때 index.html / sw.js 의 ?v= 와 같이 올린다
+  var APP_VERSION = '2026-12-05a';   // 더보기 맨 아래에 보인다. 배포할 때 index.html / sw.js 의 ?v= 와 같이 올린다
   var CFG = window.LEDGER_CONFIG || {};
   // 같은 도메인에 공동/개인 앱이 함께 올라가므로 저장 키를 경로별로 나눈다
   var NS = 'ledger:' + location.pathname.replace(/[^/]*$/, '') + ':';
@@ -100,6 +100,50 @@
         .then(function (j) { if (!j.ok) throw new Error(j.error === 'pin' ? 'PIN이 틀렸습니다' : (j.error || '오류')); return j; });
     }
   };
+
+  // ------------------------------------------------------------ 고정 항목 ↔ 그 항목에서 반영된 거래 (서버 Code.gs 의 saveRecurringSync_ 와 같은 규칙)
+  // 고정 항목을 고치면 지금 보는 사이클에 그 항목에서 반영된 거래(출처 '고정', 원문 '고정:<id>', 취소 아님)도 같이 바뀐다: 이번 수정으로 바뀐 칸만, 그리고 그 거래의 칸이 "수정 전 고정 항목 값"과 같을 때만
+  // (그 달만 따로 고쳐 둔 값은 그대로 둔다 → skipped). 날짜('일')와 정산 칸은 건드리지 않는다. 체험 모드(LocalApi)와, 이 기능을 모르는 옛 서버를 대신하는 앱 쪽 처리(recSyncOld)가 이 계산을 쓴다.
+  var REC_TX_FIELDS = [['이름', '가맹점'], ['금액', '금액'], ['카테고리', '카테고리'], ['메모', '항목'], ['결제인', '결제인'], ['분담', '분담'], ['계획', '계획'], ['유형', '유형']];   // 고정 항목 칸 → 거래 칸
+  var REC_SETTLE_FIELDS = { '금액': 1, '결제인': 1, '분담': 1, '유형': 1 };   // 정산 금액에 들어가는 칸
+  // 고정 항목 r 을 반영하면 거래의 그 칸에 들어가는 값. c: 설정 ({ ledgerType, members })
+  function recTxValue(r, field, c) {
+    var sh = c.ledgerType === 'shared', mem = c.members || [];
+    switch (field) {
+      case '금액': return Math.round(Number(String(r['금액'] == null ? '' : r['금액']).replace(/[^\d.-]/g, '')) || 0);
+      case '유형': return r['유형'] === '수입' ? '수입' : '지출';
+      case '결제인': return sh ? (canonPayer(r['결제인'], mem) || mem[0] || '') : (String(r['결제인'] || '').trim() || mem[0] || '');
+      case '분담': return sh ? String(r['분담'] || '').trim() : '';
+      case '계획': return sh ? '' : (r['계획'] === 'N' ? 'N' : 'Y');
+      case '카테고리': return String(r['카테고리'] || (r['유형'] === '수입' ? '수입' : '')).trim();
+      default: return String(r[field] == null ? '' : r[field]).trim();   // 이름·메모
+    }
+  }
+  // rows 가운데 그 사이클에 그 고정 항목에서 반영된, 살아 있는 거래
+  function recTxRows(rows, id, cycle) { var key = '고정:' + id; return (rows || []).filter(function (o) { return o['사이클'] === cycle && o['출처'] === '고정' && String(o['원문'] || '') === key && o['상태'] !== '취소'; }); }
+  // 돌려주는 값: { patches: [{ row: 거래, tx: { 거래 칸: 새 값 } }], skipped: [{ id, field: 고정 항목 칸, reason: 'custom' }], settled: 이미 정산된 지출인데 정산에 들어가는 칸이 바뀌는 건수 }
+  function recSyncPlan(prev, next, rows, c, dict, rules) {
+    var out = { patches: [], skipped: [], settled: 0 };
+    var changed = REC_TX_FIELDS.filter(function (f) { return recTxValue(prev, f[0], c) !== recTxValue(next, f[0], c); });
+    if (!changed.length) return out;
+    rows.forEach(function (o) {
+      var tx = {}, n = 0, settle = false;
+      changed.forEach(function (f) {
+        var was = recTxValue(prev, f[0], c), now = recTxValue(next, f[0], c), cur = f[1] === '금액' ? Number(o['금액']) || 0 : String(o[f[1]] == null ? '' : o[f[1]]).trim();
+        if (f[1] === '결제인' && c.ledgerType === 'shared') cur = canonPayer(cur, c.members || []);
+        if (cur === now) return;   // 거래가 이미 새 값이다 (고정 항목을 그 거래에 맞춘 경우): 바꿀 것도, 알릴 것도 없다
+        var same = cur === was;
+        // 카테고리가 비어 있던 고정 항목: 반영할 때 가맹점 이름으로 추정한 카테고리가 들어갔을 수 있다 → 그 추정값(또는 빈칸)이면 고치지 않은 것으로 본다
+        if (!same && f[0] === '카테고리' && was === '') { var g = LedgerParser.guessCategory(o['가맹점'], dict || {}, rules || []); same = cur === '' || (!!g && g.category === cur); }
+        if (!same) { out.skipped.push({ id: o.id, field: f[0], reason: 'custom' }); return; }
+        tx[f[1]] = now; n++; if (REC_SETTLE_FIELDS[f[0]]) settle = true;
+      });
+      if (!n) return;
+      if (settle && o['유형'] === '지출' && o['정산'] === 'O') out.settled++;
+      out.patches.push({ row: o, tx: tx });
+    });
+    return out;
+  }
 
   // 체험 모드: 서버 없이 기기 localStorage 에만 저장. 서버와 같은 응답 모양을 돌려준다.
   var LocalApi = (function () {
@@ -209,7 +253,13 @@
         case 'debtSave': { var d = Object.assign({ '기관': '', '소유': '', '메모': '', '활성': 'Y', '납입회차': '', '총회차': '' }, p.item || {}); if (!String(d['이름'] || '').trim()) throw new Error('이름을 입력하세요'); d['원금'] = amt(d['원금']); if (!d['원금']) throw new Error('원금을 입력하세요'); d['연이율'] = Number(String(d['연이율']).replace(/[^\d.]/g, '')) || 0; d['월상환금'] = amt(d['월상환금']); d['총회차'] = Number(d['총회차']) || ''; d['납입회차'] = d['납입회차'] === '' ? '' : (Number(d['납입회차']) || 0); d['시작일'] = String(d['시작일'] || '').substring(0, 10); if (!d['월상환금'] && !d['총회차']) throw new Error('월상환금 또는 총회차 중 하나는 입력하세요'); upsert('debt', d, 'd'); return { ok: true, item: Object.assign({}, d, { calc: debtCalc(d) }), debts: debtsRead() }; }
         case 'debtDelete': return { ok: true, deleted: del('debt', p.id), debts: debtsRead() };
         case 'events': return { ok: true, events: eventsRead() };
-        case 'eventSave': { var ev = Object.assign({ '시작일': '', '종료일': '', '메모': '', '상태': '진행' }, p.item || {}); if (!String(ev['이름'] || '').trim()) throw new Error('이벤트 이름을 입력하세요'); delete ev.stats; delete ev.payments; upsert('evt', ev, 'e'); return { ok: true, item: ev, events: eventsRead() }; }
+        case 'eventSave': { var ev = Object.assign({ '시작일': '', '종료일': '', '메모': '', '상태': '진행' }, p.item || {}); ev['이름'] = String(ev['이름'] || '').trim(); if (!ev['이름']) throw new Error('이벤트 이름을 입력하세요'); delete ev.stats; delete ev.payments;
+          var evAll = tbl('evt'), evOld = ev.id ? String((evAll.filter(function (e) { return e.id === ev.id; })[0] || {})['이름'] || '') : '', evOthers = evAll.filter(function (e) { return e.id !== ev.id; });
+          if (evOld !== ev['이름'] && evOthers.some(function (e) { return e['이름'] === ev['이름']; })) throw new Error('같은 이름의 이벤트가 이미 있습니다');
+          upsert('evt', ev, 'e');
+          // 이름이 바뀌면 거래·정산 기록의 태그도 새 이름으로 바꾼다 (서버 eventSave_·renameTag_ 와 같다: 태그는 이벤트 id 가 아니라 이름으로 이어져 있어, 안 바꾸면 그 이벤트의 지출이 0 이 된다)
+          if (evOld && evOld !== ev['이름'] && !evOthers.some(function (e) { return e['이름'] === evOld; })) { all.forEach(function (o) { if (String(o['태그'] || '').trim() === evOld) o['태그'] = ev['이름']; }); save(all); saveTbl('settle', tbl('settle').map(function (x) { if (String(x['태그'] || '').trim() === evOld) x['태그'] = ev['이름']; return x; })); }
+          return { ok: true, item: ev, events: eventsRead() }; }
         case 'eventDelete': return { ok: true, deleted: del('evt', p.id), events: eventsRead() };
         case 'items': return { ok: true, items: tbl('item').filter(function (it) { return it['거래id'] === p.txId; }) };
         case 'itemsSave': { if (!p.txId) throw new Error('거래를 먼저 저장하세요'); var keep = tbl('item').filter(function (it) { return it['거래id'] !== p.txId; }); (p.items || []).forEach(function (it) { if (!String(it['품목'] || '').trim()) return; keep.push({ id: 'i' + Math.random().toString(36).slice(2, 10), '거래id': p.txId, '품목': it['품목'], '수량': Number(it['수량']) || 1, '금액': amt(it['금액']), '등록': nowIso() }); }); saveTbl('item', keep); return { ok: true, items: keep.filter(function (it) { return it['거래id'] === p.txId; }) }; }
@@ -238,8 +288,19 @@
               case 'setConfig': { if (p.key === 'CATEGORIES') localStorage.setItem(NS + 'local.cats', JSON.stringify(String(p.value || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean))); return resolve({ ok: true, key: p.key, value: String(p.value == null ? '' : p.value), config: cfg() }); }   // 체험 모드는 카테고리 목록만 바꾼다
               case 'bootstrap': { var c0 = cfg(); var cy0 = p.cycle || c0.currentCycle; var rs0 = all.filter(function (o) { return cy0 === 'all' || o['사이클'] === cy0 || o['상태'] === '미확인'; }); rs0.sort(function (a, b) { return a['일시'] < b['일시'] ? 1 : -1; }); var m0 = merchantStats(all); var ar0 = accountsRead(); var b0 = { ok: true, config: c0, cycle: cy0, rows: rs0, summary: summary(cy0), dict: dict(), merchants: m0, recurring: recs(), recurringDue: due(cy0).map(function (r) { return r.id; }), accounts: ar0.accounts, accountsSum: ar0.sum, groups: groupsRead().filter(function (g) { return g['상태'] !== '마감'; }).slice(0, 5), debts: debtsRead(), events: eventsRead(), itemCounts: itemCounts() }; if (c0.ledgerType === 'shared') { var st0 = settlementsRead(); b0.balance = st0.balance; b0.settlements = st0.log.slice(0, 20); } else { b0.budget = budgetFor(cy0); b0.budgetSuggest = budgetSuggest(cy0); } return resolve(b0); }
               case 'recurring': { var cyr = p.cycle || cfg().currentCycle; return resolve({ ok: true, recurring: recs(), due: due(cyr).map(function (r) { return r.id; }), cycle: cyr }); }
-              case 'recurringSave': { var rl = recs(); var it = Object.assign({ '유형': '지출', '활성': 'Y', '계획': 'Y' }, p.item || {}); it['금액'] = Math.round(Number(String(it['금액']).replace(/[^\d.-]/g, '')) || 0); it['일'] = Math.min(31, Math.max(1, Number(it['일']) || 1)); it['결제인'] = it['결제인'] || cfg().members[0]; if (!it['이름']) throw new Error('이름을 입력하세요'); if (!it['금액']) throw new Error('금액을 입력하세요'); if (!it['카테고리']) it['카테고리'] = it['유형'] === '수입' ? '수입' : ''; var ri = it.id ? rl.findIndex(function (r) { return r.id === it.id; }) : -1; if (ri < 0) { it.id = 'r' + Math.random().toString(36).slice(2); rl.push(it); } else rl[ri] = it; saveRecs(rl); return resolve({ ok: true, item: it, recurring: rl }); }
-              case 'recurringDelete': { var rl2 = recs().filter(function (r) { return r.id !== p.id; }); saveRecs(rl2); return resolve({ ok: true, deleted: true, recurring: rl2 }); }
+              case 'recurringSave': { var rl = recs(); var it = Object.assign({ '유형': '지출', '활성': 'Y', '계획': 'Y' }, p.item || {}); it['금액'] = Math.round(Number(String(it['금액']).replace(/[^\d.-]/g, '')) || 0); it['일'] = Math.min(31, Math.max(1, Number(it['일']) || 1)); it['결제인'] = it['결제인'] || cfg().members[0]; if (!it['이름']) throw new Error('이름을 입력하세요'); if (!it['금액']) throw new Error('금액을 입력하세요'); if (!it['카테고리']) it['카테고리'] = it['유형'] === '수입' ? '수입' : ''; var ri = it.id ? rl.findIndex(function (r) { return r.id === it.id; }) : -1; var prevR = ri >= 0 ? rl[ri] : null; if (ri < 0) { it.id = 'r' + Math.random().toString(36).slice(2); rl.push(it); } else rl[ri] = it; saveRecs(rl);
+                var outR = { ok: true, item: it, recurring: rl };
+                // cycle 이 오면 그 사이클에 반영된 거래도 같이 고친다 (서버 saveRecurringSync_ 와 같다)
+                if (/^\d{4}-\d{2}$/.test(String(p.cycle || ''))) {
+                  var plR = prevR ? recSyncPlan(prevR, it, recTxRows(all, it.id, p.cycle), cfg(), dict(), RULES) : { patches: [], skipped: [], settled: 0 };
+                  outR.synced = plR.patches.map(function (x) { var u = normalize(x.tx, x.row); u['수정'] = nowIso(); all[all.indexOf(x.row)] = u; return u; }); if (outR.synced.length) save(all);
+                  outR.skipped = plR.skipped; outR.syncedSettled = plR.settled;
+                }
+                return resolve(outR); }
+              case 'recurringDelete': { var outD = { ok: true, deleted: true };
+                // withTxCycle 이 오면 그 사이클에 반영된 거래도 같이 지운다 (서버 deleteRecurringSync_ 와 같다)
+                if (/^\d{4}-\d{2}$/.test(String(p.withTxCycle || ''))) { var goneD = recTxRows(all, p.id, p.withTxCycle); outD.deletedTx = goneD.map(function (o) { return o.id; }); if (goneD.length) save(all.filter(function (o) { return goneD.indexOf(o) < 0; })); }
+                var rl2 = recs().filter(function (r) { return r.id !== p.id; }); saveRecs(rl2); outD.recurring = rl2; return resolve(outD); }
               // 묶음 옮기기 (서버 shareMove_ 와 같다): 거래·고정 항목 여러 건의 분담(share)·결제인(payer)을 한 번에 바꾼다
               case 'shareMove': { var cS = cfg(); if (cS.ledgerType !== 'shared') throw new Error('공동 장부에서만 쓸 수 있습니다');
                 var hasS = p.share !== undefined && p.share !== null, sS = hasS ? String(p.share).trim() : '', pS = p.payer == null ? '' : String(p.payer).trim();
@@ -442,6 +503,8 @@
     }).catch(function (e) { state.loading = false; state.syncing = false; state.error = e.message + (e.help ? '. ' + e.help : ''); renderSoft(); });
   }
   // 화면별로 추가로 받아야 하는 것 (정산 기록 전체, 통장 입출금, 카테고리 통계)
+  // 정산을 기록·완료·삭제한 응답에 든 잔액을 곧바로 화면에 넣는다 (새로 받기를 기다리는 동안 홈 정산 카드·정산 화면·통계가 옛 금액을 보이지 않게)
+  function putBalance(j) { if (!j || !j.balance) return; state.balance = j.balance; if (state.summary) state.summary.settlementAll = j.balance.remaining; }
   function loadViewData() {
     if (!hasV3() || !state.config) return Promise.resolve();
     var v = state.view;
@@ -482,7 +545,23 @@
     });
   }
   // 사이클 옮기기 (‹ ›, 저장 뒤 '보기', 사이클 시작일이 지났을 때): 기기에 받아 둔 것이 있으면 먼저 보여 주고 서버에서 새로 받는다
-  function showCycle(c) { state.cycle = c; var cc = settings.local ? null : readCache(c); if (cc) { applyBoot(cc); state.loading = false; } else state.loading = true; render(); return refresh(); }
+  // 받아 둔 것은 그 사이클을 마지막으로 본 때의 내용이라, 사이클과 무관한 값(정산 잔액·정산 기록, 고정 항목, 통장, 대출, 이벤트, 모임, 설정, 확인할 건수)까지 그것으로 바꾸면
+  // 방금 고친 것이 옛 값으로 되돌아가 보인다 (고정 항목의 결제인을 고쳐 정산이 뒤집힌 뒤 ‹ 를 누르면 고치기 전 정산 금액이 뜬다). 그런 값은 지금 화면의 것을 그대로 둔다. 그 사이클의 거래·합계·예산만 받아 둔 것을 쓴다
+  function showCycle(c) {
+    state.cycle = c; var cc = settings.local ? null : readCache(c);
+    if (cc) {
+      var live = state.config && state.summary && state.shown ? { config: state.config, dict: state.dict, merchants: state.merchants, recurring: state.recurring, accounts: state.accounts, accountsSum: state.accountsSum, debts: state.debts, events: state.events, groups: state.groups,
+        itemCounts: state.itemCounts, balance: state.balance, settlements: state.settlements, sum: state.summary } : null;
+      applyBoot(cc);
+      if (live) {
+        ['config', 'dict', 'merchants', 'recurring', 'accounts', 'accountsSum', 'debts', 'events', 'groups', 'itemCounts', 'balance', 'settlements'].forEach(function (k) { state[k] = live[k]; });
+        var s1 = state.summary; if (s1) ['settlementAll', 'balance', 'unsettledAllByPayer', 'unconfirmedTotal'].forEach(function (k) { if (live.sum[k] !== undefined) s1[k] = live.sum[k]; });
+        state.due = (state.due || []).filter(function (id) { return state.recurring.some(function (r) { return r.id === id && r['활성'] !== 'N'; }); });   // 그 사이 지우거나 끈 고정 항목은 '반영 안 됨'에서 뺀다
+      }
+      state.loading = false;
+    } else state.loading = true;
+    render(); return refresh();
+  }
   // 켜 둔 채 오래된 화면 맞추기: 앱을 다시 앞으로 가져오거나 홈·목록·달력·통계로 옮길 때, 마지막으로 받은 지 1분이 넘었으면 조용히 새로 받는다 (상대가 넣은 거래·정산·자동 수집이 보이게).
   // 그 사이 사이클 시작일(25일 0시)이 지났으면 "지금 사이클"을 보던 화면을 새 사이클로 옮긴다. 일부러 지난 사이클을 보고 있었으면 그대로 둔다.
   var lastSync = 0, liveCycle = null, rollTried = 0;   // lastSync: 마지막으로 서버에서 받은(받으려 한) 시각, liveCycle: 마지막으로 확인한 "오늘이 속한 사이클"(기기 시계), rollTried: 새 사이클로 옮기려 한 시각
@@ -527,27 +606,35 @@
   }
   function sortRows() { state.rows.sort(function (a, b) { return a['일시'] < b['일시'] ? 1 : -1; }); }
   // 요약 숫자를 거래 하나만큼 더하거나(+1) 뺀다(-1). 서버 summary_ 와 같은 규칙.
+  // 사이클과 무관한 값(확인할 건수 = 메뉴의 배지, 미정산 전체, 정산 잔액)은 지금 보는 사이클 밖의 거래에도 맞춘다 (bumpGlobal): 다른 사이클의 미확인 거래를 확인했을 때,
+  // 미정산 거래의 날짜를 다른 사이클로 옮겼을 때, 달력·전체 기간 검색에서 연 지난 거래를 고쳤을 때. 예전에는 이런 거래를 통째로 건너뛰어 서버 응답 전까지 정산 카드가 틀린 금액을 보였다
+  function bumpGlobal(o, sign) {
+    var s = state.summary; if (!s || o['상태'] === '취소') return;
+    if (o['상태'] === '미확인') s.unconfirmedTotal = Math.max(0, (s.unconfirmedTotal || 0) + sign);
+    if (o['유형'] === '수입') return;
+    if (isShared() && o['정산'] === 'X' && s.unsettledAllByPayer) {
+      var who = o['결제인'] || '', amt = (Number(o['금액']) || 0) * sign;
+      s.unsettledAllByPayer[who] = (s.unsettledAllByPayer[who] || 0) + amt;
+      var m = (state.config || {}).members || []; var a = s.unsettledAllByPayer[m[0]] || 0, b = s.unsettledAllByPayer[m[1]] || 0, d = (a - b) / 2;
+      s.settlementAll = d === 0 ? null : { from: d > 0 ? m[1] : m[0], to: d > 0 ? m[0] : m[1], amount: Math.round(Math.abs(d)) };
+    }
+    bumpBalance(o, sign);
+  }
   function bumpSummary(o, sign) {
-    var s = state.summary; if (!s || o['사이클'] !== state.cycle || o['상태'] === '취소') return;
+    var s = state.summary; if (!s || o['상태'] === '취소') return;
+    if (o['사이클'] !== state.cycle) { bumpGlobal(o, sign); return; }
     var amt = (Number(o['금액']) || 0) * sign; var cfg = state.config || {}; var who = o['결제인'] || '';
     s.count = (s.count || 0) + sign;
-    if (o['유형'] === '수입') { s.income = (s.income || 0) + amt; return; }
+    if (o['유형'] === '수입') { s.income = (s.income || 0) + amt; bumpGlobal(o, sign); return; }
     s.expense = (s.expense || 0) + amt;
     var k = o['카테고리'] || '미분류'; s.byCategory[k] = (s.byCategory[k] || 0) + amt; if (!s.byCategory[k]) delete s.byCategory[k];
     s.byPayer[who] = (s.byPayer[who] || 0) + amt; if (!s.byPayer[who]) delete s.byPayer[who];
-    if (isShared() && o['정산'] === 'X') {
-      s.unsettledByPayer[who] = (s.unsettledByPayer[who] || 0) + amt;
-      if (s.unsettledAllByPayer) {
-        s.unsettledAllByPayer[who] = (s.unsettledAllByPayer[who] || 0) + amt;
-        var m = cfg.members || []; var a = s.unsettledAllByPayer[m[0]] || 0, b = s.unsettledAllByPayer[m[1]] || 0, d = (a - b) / 2;
-        s.settlementAll = d === 0 ? null : { from: d > 0 ? m[1] : m[0], to: d > 0 ? m[0] : m[1], amount: Math.round(Math.abs(d)) };
-      }
-    }
+    if (isShared() && o['정산'] === 'X') s.unsettledByPayer[who] = (s.unsettledByPayer[who] || 0) + amt;
     if (!isShared()) { if (o['계획'] === 'Y') s.planned = (s.planned || 0) + amt; else s.unplanned = (s.unplanned || 0) + amt; }
     if (o['출처'] === '고정') s.fixed = (s.fixed || 0) + amt;
     s.variable = s.expense - (s.fixed || 0);
     var bt = s.budgetTotal || cfg.budgetTotal; if (bt) s.remaining = bt - budgetSpent(s, !isShared());
-    bumpBalance(o, sign);
+    bumpGlobal(o, sign);
   }
 
   // 오프라인 큐: 저장 실패한 add 를 보관하고 다음 기회에 다시 보낸다.
@@ -1537,7 +1624,9 @@
   // 확인 창(화면 아래에서 올라온다). to 가 없으면 '어디로 옮길까요?' 선택(손잡이를 끌지 않고 누른 경우·키보드), 있으면 끌어다 놓은 뒤의 확인.
   // 무엇이(이름·금액·건수) 어디서 어디로 가는지, 같이 바뀌는 고정 항목·거래, 이미 정산된 거래가 섞여 있는지를 보여 준다 (서버는 정산을 다시 계산하지 않는다)
   function renderSheet() {
-    var st = state.sheet; if (!st || !state.config || !canMove()) return '';
+    var st = state.sheet; if (!st || !state.config) return '';
+    if (st.kind === 'recdel') return renderRecDelSheet(st);
+    if (!canMove()) return '';
     var plan = movePlan(st.src, st.to); if (!plan) { state.sheet = null; return ''; }   // 그 사이 새로 받아 옮길 것이 없어졌다
     var m = state.config.members, inc = plan.income, pick = st.to === undefined;
     var targets = (inc ? m : [''].concat(m)).filter(function (g) { return g !== plan.from; });
@@ -1556,6 +1645,20 @@
     if (notes.length) h += '<ul class="sheet-notes">' + notes.map(function (n) { return '<li>' + n + '</li>'; }).join('') + '</ul>';
     if (pick) h += targets.map(function (g) { var nm = groupName(g, inc); return '<button type="button" class="btn block" data-act="moveto" data-v="' + esc(g) + '">' + esc(nm) + euro(nm) + '</button>'; }).join('') + '<button type="button" class="btn block sheet-cancel" data-act="sheetclose">취소</button>';
     else h += '<div class="row" style="gap:8px;margin-top:14px"><button type="button" class="btn" data-act="sheetclose">취소</button><button type="button" class="btn primary" style="flex:1" data-act="moveto" data-v="' + esc(st.to) + '">옮기기</button></div>';
+    return h + '</div>';
+  }
+  // 고정 항목 삭제 확인 창 (공동·개인 장부 모두): 지금 보는 사이클에 그 항목에서 반영된 거래가 있을 때만 뜬다. 그 거래도 같이 지울지 / 고정 항목만 지울지 / 그만둘지
+  function renderRecDelSheet(st) {
+    var rec = state.recurring.filter(function (r) { return r.id === st.id; })[0], rows = rec ? recTxRows(state.rows, rec.id, state.cycle) : [];
+    if (!rec || !rows.length) { state.sheet = null; return ''; }   // 그 사이 새로 받아 항목이나 반영 거래가 없어졌다
+    var sum = rows.reduce(function (a, o) { return a + (Number(o['금액']) || 0); }, 0), settled = rows.filter(isSettledExpense).length, word = cycWord();
+    var desc = rows.length === 1 ? (rows[0]['가맹점'] || rec['이름']) + ' ' + won(rows[0]['금액']) : '합계 ' + won(sum);
+    var h = '<div class="sheet-back" data-act="sheetclose"></div><div class="sheet" role="dialog" aria-modal="true" aria-label="고정 항목 삭제"><h2>고정 항목을 지울까요?</h2>';
+    h += '<div class="sheet-what"><b>' + esc(rec['이름']) + '</b> 매달 ' + won(rec['금액']) + '</div>';
+    h += '<ul class="sheet-notes"><li>' + word + '에 이 항목에서 반영된 거래가 ' + rows.length + '건 있습니다 (' + esc(desc) + '). 같이 지우면 홈의 지출' + (isShared() ? '·정산' : '') + '에서도 빠집니다.</li><li>지난 사이클에 반영된 거래는 어느 쪽을 골라도 그대로 남습니다.</li>';
+    if (settled) h += '<li><span class="warn">이미 정산된 거래' + (rows.length > 1 ? ' ' + settled + '건이 들어 있습니다' : '입니다') + '. 지워도 정산 금액은 다시 계산되지 않습니다.</span></li>';
+    h += '</ul><button type="button" class="btn block danger" data-act="recdelgo" data-v="tx">' + word + '에 반영된 거래 ' + rows.length + '건(' + esc(desc) + ')도 같이 지우기</button>';
+    h += '<button type="button" class="btn block" data-act="recdelgo" data-v="keep">고정 항목만 지우기 (거래는 남김)</button><button type="button" class="btn block sheet-cancel" data-act="sheetclose">취소</button>';
     return h + '</div>';
   }
   // 서버에 보내기. 새 서버: shareMove 한 번. 옛 서버(이 액션을 모른다 → 'unknown action'): 거래마다 update, 고정 항목마다 recurringSave 를 차례로 부른다 (요청 하나가 3~5초라 느리지만 결과는 같다)
@@ -1668,14 +1771,29 @@
     var p;
     switch (form.id) {
       case 'settleform': { var v = formVals(form, ['from', 'to', 'amount', 'date', 'memo', 'tag']); if (!num(v.amount)) { toast('금액을 입력하세요'); if (btn) btn.disabled = false; return; }
-        p = api.call('settlePay', { from: v.from, to: v.to, amount: num(v.amount), date: v.date, memo: v.memo, tag: v.tag }).then(function (j) { toast(j.closed ? '남은 금액이 0이 되어 정산 완료 처리했습니다' : '기록했습니다'); return refresh(); }); break; }
+        p = api.call('settlePay', { from: v.from, to: v.to, amount: num(v.amount), date: v.date, memo: v.memo, tag: v.tag }).then(function (j) { putBalance(j); toast(j.closed ? '남은 금액이 0이 되어 정산 완료 처리했습니다' : '기록했습니다'); return refresh(); }); break; }
       case 'accform': { var a = Object.assign({ id: id }, formVals(form, ['이름', '종류', '소유', '메모', '활성', '목표금액', '목표일'])); a['목표금액'] = a['목표금액'] ? num(a['목표금액']) : ''; p = api.call('accountSave', { item: a }).then(function (j) { state.accEdit = null; state.accSel = j.item.id; toast('저장했습니다'); return refresh(); }); break; }
       case 'acctransferform': { var tf = formVals(form, ['from', 'to', 'amount', 'date', 'memo']); if (!num(tf.amount)) { toast('금액을 입력하세요'); if (btn) btn.disabled = false; return; } p = api.call('accountTransfer', { from: tf.from, to: tf.to, amount: num(tf.amount), date: tf.date, memo: tf.memo }).then(function (j) { state.accLogs = {}; return done('옮겼습니다')(j); }); break; }
       case 'acctxeditform': { var ex = formVals(form, ['일시', '구분', '금액', '메모']); if (!num(ex['금액'])) { toast('금액을 입력하세요'); if (btn) btn.disabled = false; return; } ex['금액'] = num(ex['금액']); p = api.call('accountTxUpdate', { id: id, tx: ex }).then(function () { state.accTxEdit = null; state.accLogs = {}; toast('고쳤습니다'); return refresh().then(function () { return loadAccLog(); }); }); break; }
       case 'acctxform': { var t = formVals(form, ['통장', '구분', '금액', '일시', '메모']); if (!num(t['금액'])) { toast('금액을 입력하세요'); if (btn) btn.disabled = false; return; } t['금액'] = num(t['금액']); p = api.call('accountTxAdd', { tx: t }).then(done('기록했습니다')); break; }
       case 'debtform': { var d = Object.assign({ id: id }, formVals(form, ['이름', '기관', '시작일', '원금', '연이율', '월상환금', '총회차', '납입회차', '소유', '메모', '활성']));
         // 월상환금이 한 달 이자 이하인 대출(전세대출처럼 이자만 내는 대출)도 저장한다. 서버가 calc.endless 로 알려 주면 '이자만 내는 대출'로 보여 준다
-        p = api.call('debtSave', { item: d }).then(function () { state.debtEdit = null; toast('저장했습니다'); return refresh(); }); break; }
+        // '매달 고정 지출로 등록'해 둔 상환 항목(메모 '부채:<id>')이 있으면 대출을 고칠 때 같이 맞춘다: 월상환금이 바뀌었고 고정 항목 금액이 고치기 전 월상환금 그대로면 새 금액으로, 이름이 "<대출 이름> 상환" 그대로면 새 이름으로.
+        // 고정 항목 금액을 따로 고쳐 두었으면 그대로 두고 알린다. 지금 보는 사이클에 반영된 거래는 고정 항목을 고칠 때와 같은 규칙으로 따라간다 (recSave)
+        var dPrev = id ? (state.debts || []).filter(function (x) { return x.id === id; })[0] : null, dRec = dPrev ? state.recurring.filter(function (r) { return r['메모'] === '부채:' + id; })[0] : null, dCyc = state.cycle;
+        p = api.call('debtSave', { item: d }).then(function (j) {
+          state.debtEdit = null; var nd = j.item;
+          if (!dRec || !nd || !nd.calc || !dPrev.calc) { toast('저장했습니다'); return refresh(); }
+          var m0 = dPrev.calc.monthly, m1 = nd.calc.monthly, amtCh = m1 > 0 && m1 !== m0, follow = amtCh && Number(dRec['금액']) === m0, it = Object.assign({}, dRec);
+          if (follow) it['금액'] = m1;
+          if (String(nd['이름']) !== String(dPrev['이름']) && dRec['이름'] === dPrev['이름'] + ' 상환') it['이름'] = nd['이름'] + ' 상환';
+          if (it['금액'] === dRec['금액'] && it['이름'] === dRec['이름']) { toast('저장했습니다' + (amtCh ? '. 고정 지출 "' + dRec['이름'] + '"(월 ' + won(dRec['금액']) + ')은 금액을 따로 고쳐 둔 것이라 그대로 두었습니다' : ''), null, null, amtCh ? 8000 : 0); return refresh(); }
+          return recSave(it, Object.assign({}, dRec), dCyc).then(function (o) {
+            if (state.cycle === dCyc) putRows(o.res.synced);
+            var n = o.res.synced.length;
+            toast('저장했습니다. 고정 지출 "' + it['이름'] + '"도 ' + (follow ? '월 ' + won(m1) + '으로 ' : '') + '바꿨습니다' + (n ? ' (' + cycName(dCyc) + ' 거래 ' + n + '건 포함)' : '') + (o.res.skipped.length || o.err ? '. ' + cycName(dCyc) + ' 거래는 그대로 두었습니다' : ''), null, null, 8000);
+          }, function () { toast('대출은 저장했지만 고정 지출 "' + dRec['이름'] + '"은 바꾸지 못했습니다. 고정 항목에서 고쳐 주세요', null, null, 8000); }).then(function () { return refresh(); });
+        }); break; }
       case 'evtform': { var ev = Object.assign({ id: id }, formVals(form, ['이름', '시작일', '종료일', '메모', '상태'])); p = api.call('eventSave', { item: ev }).then(function () { state.evtEdit = null; toast('저장했습니다'); return refresh(); }); break; }
       case 'recapplyform': {
         var ids = [], amounts = {}, ud = [], zero = null;   // zero: 체크돼 있는데 금액을 비우거나 0 으로 고친 첫 항목
@@ -1686,7 +1804,10 @@
         p = api.call('applyRecurring', { cycle: state.cycle, ids: ids, amounts: amounts, updateDefault: ud }).then(function (j) {
           var skip = ids.length - j.added;   // 이 화면은 열어 둔 동안 새로 받지 않는다: 그 사이 상대가 먼저 반영했으면 서버가 건너뛴다. 고친 금액이 조용히 버려지지 않게 알린다
           toast(j.added + '건을 거래에 넣었습니다' + (skip > 0 ? '. ' + skip + '건은 이미 반영됐거나 꺼진 항목이라 건너뛰었습니다 (금액은 목록에서 고치세요)' : ''), null, null, skip > 0 ? 8000 : 0);
-          go('home'); return refresh();
+          // 응답으로 받은 거래를 곧바로 화면에 넣는다: 새로 받기를 기다리는 몇 초 동안 홈이 옛 합계와 '반영 안 된 고정 항목' 카드를 그대로 보이지 않게 (다시 눌러 또 반영하려 들게 된다)
+          var got = (j.rows || []).filter(function (r) { return r && r.id && r['사이클'] === state.cycle && !state.rows.some(function (x) { return x.id === r.id; }); });
+          got.forEach(function (r) { state.rows.push(r); bumpSummary(r, 1); }); if (got.length) { sortRows(); state.due = state.due.filter(function (rid) { return !got.some(function (r) { return r['원문'] === '고정:' + rid; }); }); }
+          lastSync = Date.now(); go('home'); return refresh();
         }); break;
       }
       case 'groupform': { var gv = Object.assign({ id: id }, formVals(form, ['이름', '날짜', '참여자', '메모', '상태'])); p = api.call('groupSave', { item: gv }).then(function (j) { state.groups = j.groups; state.groupEdit = null; state.groupSel = j.item.id; toast('저장했습니다'); render(); }); break; }
@@ -1709,7 +1830,63 @@
     var form = e.target; var item = { id: form.getAttribute('data-id') || '' };
     ['유형', '이름', '금액', '카테고리', '결제인', '일', '계획', '활성', '메모', '분담'].forEach(function (k) { var el = form.querySelector('[name=' + k + ']'); if (el) item[k] = el.value; });
     var btn = form.querySelector('[type=submit]'); btn.disabled = true;
-    api.call('recurringSave', { item: item }).then(function () { state.recEdit = null; toast('저장했습니다'); return refresh(); }).catch(function (err) { btn.disabled = false; toast('실패: ' + err.message); });
+    // 지금 보는 사이클(cycle)을 같이 보낸다: 서버가 그 사이클에 이 항목에서 반영된 거래도 같이 고치고, 무엇을 바꿨는지(synced)·따로 고쳐 둔 값이라 그대로 둔 것(skipped)을 알려 준다
+    var prev = item.id ? state.recurring.filter(function (r) { return r.id === item.id; })[0] : null; prev = prev ? Object.assign({}, prev) : null;
+    var cyc = state.cycle;
+    recSave(item, prev, cyc).then(function (o) {
+      state.recEdit = null;
+      if (o.err) { renderSoft(); toast('고정 항목은 저장했지만 ' + cycName(cyc) + ' 거래는 바꾸지 못했습니다: ' + o.err.message, null, null, 8000); return refresh(true); }
+      return recSaved(prev, o.saved, o.res, cyc);
+    }).catch(function (err) { btn.disabled = false; toast('실패: ' + err.message); });
+  }
+  // 고정 항목 저장 + 그 사이클에 반영된 거래 맞추기. prev: 고치기 전의 항목 (새 항목이면 null). 돌려주는 값: { saved: 저장된 항목, res: { synced, skipped, syncedSettled }, err: 고정 항목은 저장됐는데 거래를 못 바꾼 이유(옛 서버에서만) }
+  function recSave(item, prev, cyc) {
+    return api.call('recurringSave', { item: item, cycle: cyc }).then(function (j) {
+      if (j.recurring) state.recurring = j.recurring;
+      var saved = j.item || item;
+      if (j.synced !== undefined || !prev) return { saved: saved, res: { synced: j.synced || [], skipped: j.skipped || [], syncedSettled: j.syncedSettled || 0 } };
+      // 옛 서버(cycle 을 모른다 → 응답에 synced 가 없다): 앱이 같은 규칙으로 그 거래를 하나씩 고친다
+      return recSyncOld(prev, saved, cyc).then(function (r) { return { saved: saved, res: r }; }, function (err) { return { saved: saved, res: { synced: [], skipped: [], syncedSettled: 0 }, err: err }; });
+    });
+  }
+  // ---- 고정 항목을 고치거나 지운 뒤: 같이 바뀐 거래를 화면에 먼저 넣고(홈 지출·정산·묶음이 바로 맞게) 무엇이 같이 바뀌었는지 알린 다음 새로 받는다
+  function cycName(c) { return c === todayCycle() ? '이번 사이클' : '이 사이클'; }
+  function josa(w, a, b) { var c = String(w).charCodeAt(String(w).length - 1); return c >= 0xAC00 && c <= 0xD7A3 ? ((c - 0xAC00) % 28 ? a : b) : a + '(' + b + ')'; }   // 금액을 / 카테고리를, 금액은 / 메모는
+  function putRows(rows) { (rows || []).forEach(function (r) { var i = state.rows.map(function (x) { return x.id; }).indexOf(r.id); if (i < 0) return; bumpSummary(state.rows[i], -1); state.rows[i] = r; bumpSummary(r, 1); }); sortRows(); }
+  function dropRows(ids) { (ids || []).forEach(function (id) { var i = state.rows.map(function (x) { return x.id; }).indexOf(id); if (i < 0) return; var r = state.rows[i]; state.rows.splice(i, 1); bumpSummary(r, -1); }); }
+  function recSyncOld(prev, next, cyc) {
+    var rows = recTxRows(state.cycle === cyc ? state.rows : [], prev.id, cyc);
+    var pl = recSyncPlan(prev, next, rows, state.config, state.dict, catRules()), p = Promise.resolve(), synced = [];
+    pl.patches.forEach(function (x) { p = p.then(function () { lastSync = Date.now(); return api.call('update', { id: x.row.id, tx: x.tx }); }).then(function (j) { synced.push(j.row || Object.assign({}, x.row, x.tx)); }); });
+    return p.then(function () { return { synced: synced, skipped: pl.skipped, syncedSettled: pl.settled }; });
+  }
+  function recSaved(prev, saved, res, cyc) {
+    var word = cycName(cyc), n = res.synced.length, labels = [];
+    res.skipped.forEach(function (x) { var l = x.field === '계획' ? '계획 여부' : x.field; if (labels.indexOf(l) < 0) labels.push(l); });
+    var msg = n ? '고정 항목과 ' + word + ' 거래 ' + n + '건을 바꿨습니다' : '저장했습니다';
+    if (labels.length) { var ls = labels.join('·'), last = labels[labels.length - 1]; msg += n ? '. 따로 고쳐 둔 ' + ls + josa(last, '은', '는') + ' 그대로 두었습니다' : '. ' + word + ' 거래는 ' + ls + josa(last, '을', '를') + ' 따로 고쳐 둔 것이라 그대로 두었습니다'; }
+    if (res.syncedSettled) msg += '. 이미 정산된 거래라 정산 금액은 다시 계산되지 않습니다';
+    if (prev && Number(prev['일']) !== Number(saved['일']) && recTxRows(state.cycle === cyc ? state.rows : [], prev.id, cyc).length) msg += '. ' + word + '에 이미 반영된 거래의 날짜는 그대로입니다';
+    if (state.cycle === cyc) putRows(res.synced);
+    lastSync = Date.now(); renderSoft(); toast(msg, null, null, msg.length > 12 ? 8000 : 0);
+    return refresh();
+  }
+  // 고정 항목 삭제. withTx: 지금 보는 사이클에 이 항목에서 반영된 거래도 같이 지운다 (요청 하나로: recurringDelete 의 withTxCycle). 옛 서버는 이 값을 몰라 응답에 deletedTx 가 없다 → 앱이 그 거래를 하나씩 지운다
+  function recDelete(id, withTx) {
+    var cyc = state.cycle, word = cycName(cyc), rows = recTxRows(state.rows, id, cyc), key = 'recdel:' + id;
+    state.sheet = null; if (busyAct[key]) { render(); return; } busyAct[key] = true; render();
+    var settled = withTx ? rows.filter(isSettledExpense).length : 0;
+    api.call('recurringDelete', withTx ? { id: id, withTxCycle: cyc } : { id: id }).then(function (j) {
+      state.recEdit = null; if (j.recurring) state.recurring = j.recurring;
+      if (!withTx) { renderSoft(); toast('삭제했습니다' + (rows.length ? '. ' + word + ' 거래 ' + rows.length + '건은 남겼습니다' : ''), null, null, rows.length ? 6000 : 0); return refresh(); }
+      var p = Promise.resolve(j.deletedTx);
+      if (j.deletedTx === undefined) { var gone = []; p = Promise.resolve(); rows.forEach(function (o) { p = p.then(function () { lastSync = Date.now(); return api.call('delete', { id: o.id }); }).then(function () { gone.push(o.id); }); }); p = p.then(function () { return gone; }); }
+      return p.then(function (ids) {
+        if (state.cycle === cyc) dropRows(ids);
+        lastSync = Date.now(); renderSoft(); toast(ids.length ? '고정 항목과 ' + word + ' 거래 ' + ids.length + '건을 지웠습니다' + (settled ? '. 이미 정산된 거래라 정산 금액은 다시 계산되지 않습니다' : '') : '삭제했습니다', null, null, ids.length ? 6000 : 0);
+        return refresh();
+      }, function (err) { renderSoft(); toast('고정 항목은 지웠지만 ' + word + ' 거래는 지우지 못했습니다: ' + err.message, null, null, 8000); return refresh(true); });
+    }).catch(function (err) { toast('실패: ' + err.message); }).then(function () { delete busyAct[key]; });
   }
 
   function renderSetup() {
@@ -1871,8 +2048,10 @@
     state.prefill = null;
     var btn = form.querySelector('[type=submit]'); btn.disabled = true;
     // 먼저 화면에 반영하고(즉시), 서버에는 뒤에서 보낸다. 실패하면 되돌린다.
-    var local = localTx(tx, id); var idx = -1, prev = null;
-    if (id) { idx = state.rows.map(function (r) { return r.id; }).indexOf(id); prev = idx >= 0 ? state.rows[idx] : null; if (prev) { bumpSummary(prev, -1); state.rows[idx] = local; bumpSummary(local, 1); sortRows(); } }
+    var far = id ? findRow(id) : null;   // 고치기 전의 거래 (지금 사이클 목록에 없는 거래일 수도 있다)
+    var local = localTx(tx, id); var idx = -1, prev = null, sum0 = null;
+    if (id) { idx = state.rows.map(function (r) { return r.id; }).indexOf(id); prev = idx >= 0 ? state.rows[idx] : null; if (prev) { bumpSummary(prev, -1); state.rows[idx] = local; bumpSummary(local, 1); sortRows(); }
+      else if (far) { sum0 = state.summary; bumpGlobal(far, -1); bumpGlobal(local, 1); } }   // 목록에 없는 거래: 사이클 합계는 새로 받을 때 맞추고, 정산 잔액·확인할 건수만 먼저 맞춘다
     else { local.id = 'tmp-' + Date.now(); if (local['사이클'] === state.cycle) { state.rows.push(local); sortRows(); bumpSummary(local, 1); } }
     if (id && !prev) state.extra = {}; else delete state.extra[local['사이클']];   // 지금 사이클 밖의 거래를 고쳤으면 달력이 받아 둔 것을 다시 받게 한다
     state.editRow = null;
@@ -1896,7 +2075,7 @@
         renderSoft(); return;
       }
       var at = state.rows.indexOf(local);   // 먼저 그려 둔 줄이 지금 있는 자리. 정렬로 자리가 바뀌었을 수 있고, 그 사이 서버 값으로 새로 받았으면(-1) 되돌릴 것이 없다
-      if (id) { if (prev && at >= 0) { bumpSummary(local, -1); state.rows[at] = prev; bumpSummary(prev, 1); sortRows(); } }
+      if (id) { if (prev && at >= 0) { bumpSummary(local, -1); state.rows[at] = prev; bumpSummary(prev, 1); sortRows(); } else if (!prev && far && sum0 && state.summary === sum0) { bumpGlobal(local, -1); bumpGlobal(far, 1); } }   // sum0: 그 사이 새로 받았으면(요약이 새 객체) 되돌릴 것이 없다
       else { if (at >= 0) { state.rows.splice(at, 1); bumpSummary(local, -1); } }
       if (!id && !settings.local && err.queueable) { if (items && items.length) tx._items = items; var q = queue(); q.push(tx); saveQueue(q); toast((err.offline ? '오프라인' : '서버 연결 안 됨') + ': 연결되면 자동으로 저장합니다 (' + q.length + '건 대기)', null, null, 6000); }
       else toast('저장 실패, 되돌렸습니다: ' + err.message, null, null, 6000);
@@ -1970,7 +2149,7 @@
           var su = s.balance && s.balance.unknownPayers;
           if (!confirm(rb.from + ' → ' + rb.to + ' ' + won(rb.amount) + '을 보낸 것으로 기록하고, 미정산 거래를 모두 정산 완료로 표시합니다.' + (su && su.count > 0 ? '\n(결제인을 알 수 없는 ' + su.count + '건 ' + won(su.sum) + '은 계산에서 빠져 미정산으로 남습니다)' : '') + ' 계속할까요?')) return;
           return api.call('settleFinish', { expect: { from: rb.from, to: rb.to, amount: rb.amount } }).then(function (j) {
-            var pm = j.payment;
+            var pm = j.payment; putBalance(j);
             if (pm && pm['보낸사람'] === rb.from && pm['받는사람'] === rb.to && Number(pm['금액']) === rb.amount) toast('정산 완료 (' + won(rb.amount) + ' 기록 · ' + j.settledTx + '건)');
             else toast('정산 완료. 그 사이 금액이 바뀌어 ' + (pm ? pm['보낸사람'] + ' → ' + pm['받는사람'] + ' ' + won(pm['금액']) + '으로' : '보낸 돈 없이') + ' 기록됐습니다 (확인한 금액 ' + won(rb.amount) + '). 정산 기록을 확인해 주세요', null, null, 10000);
             return refresh();
@@ -1978,7 +2157,7 @@
         }).catch(function (err) { toast('실패: ' + err.message, null, null, 6000); return refresh(true); }).then(function () { delete busyAct.settlefinish; el.disabled = false; el.textContent = sfLabel; });
         break;
       }
-      case 'settledel': if (!confirm('이 정산 기록을 지울까요?')) break; api.call('settleDelete', { id: el.getAttribute('data-id') }).then(function () { toast('지웠습니다'); return refresh(); }).catch(function (err) { toast('실패: ' + err.message); }); break;
+      case 'settledel': if (!confirm('이 정산 기록을 지울까요?')) break; api.call('settleDelete', { id: el.getAttribute('data-id') }).then(function (j) { putBalance(j); toast('지웠습니다'); return refresh(); }).catch(function (err) { toast('실패: ' + err.message); }); break;
       case 'accnew': state.accEdit = 'new'; render(); break;
       case 'accedit': state.accEdit = el.getAttribute('data-id'); render(); window.scrollTo(0, 0); break;
       case 'acccancel': state.accEdit = null; render(); break;
@@ -2090,14 +2269,19 @@
       case 'rectoggle': {
         var rid = el.getAttribute('data-id'); var ritem = state.recurring.filter(function (r) { return r.id === rid; })[0]; if (!ritem) break;
         var copy = Object.assign({}, ritem, { '활성': ritem['활성'] === 'N' ? 'Y' : 'N' });
-        api.call('recurringSave', { item: copy }).then(function () { toast(copy['활성'] === 'N' ? '껐습니다' : '켰습니다'); return refresh(); }).catch(function (err) { toast('실패: ' + err.message); });
+        var offKept = copy['활성'] === 'N' && recTxRows(state.rows, rid, state.cycle).length > 0;   // 끄기 = 다음부터 반영하지 않는다. 이미 반영된 거래는 그대로 둔다 (그 사실을 알린다)
+        api.call('recurringSave', { item: copy }).then(function () { toast(copy['활성'] === 'N' ? '껐습니다' + (offKept ? '. ' + cycWord() + '에 이미 반영된 거래는 그대로입니다' : '') : '켰습니다', null, null, offKept ? 6000 : 0); return refresh(); }).catch(function (err) { toast('실패: ' + err.message); });
         break;
       }
       case 'recdel': {
+        var delId = el.getAttribute('data-id');
+        // 지금 보는 사이클에 이 항목에서 반영된 거래가 있으면 그 거래를 어떻게 할지 앱 안의 창에서 고르게 한다 (같이 지우기 / 고정 항목만 / 취소). 없으면 전처럼 묻고 지운다
+        if (recTxRows(state.rows, delId, state.cycle).length) { state.sheet = { kind: 'recdel', id: delId }; render(); var db = document.querySelector('.sheet .sheet-cancel'); if (db && db.focus) db.focus(); break; }   // 키보드 Enter 가 곧바로 지우지 않게 '취소'에 커서를 둔다
         if (!confirm('이 고정 항목을 삭제할까요? 이미 거래에 반영된 내역은 남습니다.')) break;
-        api.call('recurringDelete', { id: el.getAttribute('data-id') }).then(function () { state.recEdit = null; toast('삭제했습니다'); return refresh(); }).catch(function (err) { toast('실패: ' + err.message); });
+        recDelete(delId, false);
         break;
       }
+      case 'recdelgo': if (state.sheet && state.sheet.kind === 'recdel') recDelete(state.sheet.id, el.getAttribute('data-v') === 'tx'); break;
       case 'recapply': { if (!state.recurring.some(function (r) { return state.due.indexOf(r.id) >= 0; })) { toast('반영할 항목이 없습니다'); break; } go('recapply'); break; }
     }
   });

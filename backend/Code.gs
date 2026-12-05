@@ -19,7 +19,7 @@ var SHEET_CFG = '설정';
 var SHEET_DICT = '사전';
 var SHEET_REC = '고정';
 var API_VERSION = 3;   // 요청 처리(handle_/read_/응답 모양)가 바뀌면 1 올린다. 앱이 옛 서버를 감지해 안내하는 데 쓴다.
-var SERVER_BUILD = '2026-11-24b';   // 코드를 고칠 때마다 올린다. 자동 업데이트가 GitHub 와 비교할 때 쓰고 doGet 응답에도 보인다.
+var SERVER_BUILD = '2026-12-05a';   // 코드를 고칠 때마다 올린다. 자동 업데이트가 GitHub 와 비교할 때 쓰고 doGet 응답에도 보인다.
 
 // 고정 탭 열. 일 = 매달 며칠에 나가는지(1~31). 계획 = 개인 장부에서 계획 지출로 넣을지(Y/N). 활성 = N 이면 반영하지 않음.
 var RCOLS = ['id', '유형', '이름', '금액', '카테고리', '결제인', '일', '계획', '활성', '메모', '등록', '수정', '분담'];   // 분담(v3.1, 공동): 반영될 거래의 분담 (빈칸=같이, 이름=그 사람 전액)
@@ -104,8 +104,8 @@ function handle_(req) {
         case 'confirm': return json_({ ok: true, row: updateTx_(req.id, { '상태': '확인' }) });
         case 'settle': return json_({ ok: true, settled: settle_(req.cycle) });
         case 'ingest': return json_({ ok: true, row: ingest_(req) });
-        case 'recurringSave': return json_({ ok: true, item: saveRecurring_(req.item || {}), recurring: readRecurring_() });
-        case 'recurringDelete': return json_({ ok: true, deleted: deleteRecurring_(req.id), recurring: readRecurring_() });
+        case 'recurringSave': { var rsv = saveRecurringSync_(req.item || {}, req.cycle); return json_(Object.assign({ ok: true }, rsv, { recurring: readRecurring_() })); }   // cycle 이 오면 그 사이클에 반영된 거래도 같이 고친다 (synced·skipped·syncedSettled 가 더 온다). 안 오면 전과 같다
+        case 'recurringDelete': { var rdl = deleteRecurringSync_(req.id, req.withTxCycle); return json_(Object.assign({ ok: true }, rdl, { recurring: readRecurring_() })); }   // withTxCycle 이 오면 그 사이클에 반영된 거래도 같이 지운다 (deletedTx 가 더 온다)
         case 'applyRecurring': { var ap = applyRecurring_(req.cycle || currentCycle_(), req.ids, req.amounts, req.updateDefault); return json_({ ok: true, added: ap.length, rows: ap }); }
         case 'shareMove': return json_(Object.assign({ ok: true }, shareMove_(req)));
         // ---- v3
@@ -811,6 +811,74 @@ function deleteRecurring_(id) {
   var ids = sh.getRange(2, 1, last - 1, 1).getValues();
   for (var i = 0; i < ids.length; i++) if (String(ids[i][0]) === String(id)) { sh.deleteRow(i + 2); CACHE_.rec = null; return true; }
   return false;
+}
+
+// ---- 고정 항목을 고치거나 지울 때, 그 항목에서 이미 반영된 거래도 같이 (2026-12)
+// 고정 항목을 "거래에 반영"하면 거래가 생긴다 (applyRecurring_). 그 뒤 고정 항목만 고치면 이미 반영된 거래는 옛 값으로 남아 홈의 지출·정산·묶음이 안 바뀐다.
+// 그래서 앱이 지금 보는 사이클(cycle)을 같이 보내면, 그 사이클에 그 항목에서 반영된 거래(출처 '고정', 원문 '고정:<id>', 취소 아님)를 찾아 이번 수정으로 바뀐 칸만 같이 바꾼다.
+// 고정 항목 칸 → 거래 칸. '일'(날짜)은 건드리지 않는다. 다른 사이클의 거래도 건드리지 않는다.
+var REC_TX_FIELDS_ = [['이름', '가맹점'], ['금액', '금액'], ['카테고리', '카테고리'], ['메모', '항목'], ['결제인', '결제인'], ['분담', '분담'], ['계획', '계획'], ['유형', '유형']];
+var REC_SETTLE_FIELDS_ = { '금액': 1, '결제인': 1, '분담': 1, '유형': 1 };   // 정산 금액에 들어가는 칸
+// 고정 항목 r 을 반영하면 거래의 그 칸에 들어가는 값 (applyRecurring_ → normalizeTx_ 를 거친 모양)
+function recTxValue_(r, field) {
+  var shared = cfg_('LEDGER_TYPE') === 'shared', mem = split_(cfg_('MEMBERS'));
+  switch (field) {
+    case '금액': return Number(r['금액']) || 0;
+    case '유형': return r['유형'] === '수입' ? '수입' : '지출';
+    case '결제인': return shared ? (payer_(r['결제인'], mem) || mem[0] || '') : (String(r['결제인'] || '').trim() || mem[0] || '');
+    case '분담': return shared ? String(r['분담'] || '').trim() : '';
+    case '계획': return shared ? '' : (r['계획'] === 'N' ? 'N' : 'Y');   // 공동 장부는 계획 칸을 쓰지 않는다
+    default: return String(r[field] === undefined || r[field] === null ? '' : r[field]).trim();   // 이름·카테고리·메모
+  }
+}
+// 그 사이클에 그 고정 항목에서 반영된, 살아 있는 거래
+function recurringTx_(id, cycle) {
+  var key = recurringKey_(id);
+  return allTx_().filter(function (o) { return o['사이클'] === cycle && o['출처'] === '고정' && String(o['원문']) === key && o['상태'] !== '취소'; });
+}
+// 돌려주는 값: { item } (cycle 이 없거나 사이클 모양이 아니면 여기까지 — 옛 앱과 같다)
+//   + synced: 같이 바꾼 거래(바뀐 뒤의 줄), skipped: [{ id: 거래 id, field: 고정 항목 칸 이름, reason: 'custom' }], syncedSettled: 같이 바꾼 거래 가운데 이미 정산된(O) 지출이고 정산에 들어가는 칸이 바뀐 건수
+// 그 달만 따로 고쳐 둔 값은 덮어쓰지 않는다: 거래의 그 칸이 "수정 전 고정 항목 값"과 같을 때만 바꾼다 (반영할 때 이번 달 전기료만 73,400 으로 넣었으면 고정 항목 금액을 바꿔도 그 거래 금액은 그대로 → skipped).
+// 정산 칸은 건드리지 않는다. 이미 정산된(O) 거래도 값은 맞춰 바꾸지만 정산 금액은 다시 계산되지 않는다 (앱이 알린다).
+function saveRecurringSync_(item, cycle) {
+  cycle = cycleStr_(cycle);
+  var sync = /^\d{4}-\d{2}$/.test(cycle);
+  var prev = sync && item.id ? readRecurring_().filter(function (r) { return String(r.id) === String(item.id); })[0] : null;
+  var saved = saveRecurring_(item);
+  var out = { item: saved };
+  if (!sync) return out;
+  out.synced = []; out.skipped = []; out.syncedSettled = 0;
+  if (!prev) return out;   // 새로 만든 항목: 반영된 거래가 없다
+  var changed = REC_TX_FIELDS_.filter(function (f) { return recTxValue_(prev, f[0]) !== recTxValue_(saved, f[0]); });
+  if (!changed.length) return out;
+  recurringTx_(prev.id, cycle).forEach(function (o) {
+    var patch = {}, n = 0, settle = false;
+    changed.forEach(function (f) {
+      var was = recTxValue_(prev, f[0]), now = recTxValue_(saved, f[0]), cur = f[1] === '금액' ? Number(o['금액']) || 0 : String(o[f[1]] === undefined || o[f[1]] === null ? '' : o[f[1]]).trim();
+      if (cur === now) return;   // 거래가 이미 새 값이다 (고정 항목을 그 거래에 맞춘 경우): 바꿀 것도, 알릴 것도 없다
+      var same = cur === was;
+      // 카테고리가 비어 있던 고정 항목: 반영할 때 가맹점 이름으로 추정한 카테고리가 들어갔을 수 있다 → 그 추정값(또는 빈칸)이면 고치지 않은 것으로 본다
+      if (!same && f[0] === '카테고리' && was === '') { var g = LedgerParser.guessCategory(o['가맹점'], readDict_(), rules_()); same = cur === '' || (!!g && g.category === cur); }
+      if (!same) { out.skipped.push({ id: o.id, field: f[0], reason: 'custom' }); return; }
+      patch[f[1]] = now; n++; if (REC_SETTLE_FIELDS_[f[0]]) settle = true;
+    });
+    if (!n) return;
+    if (settle && o['유형'] === '지출' && o['정산'] === 'O') out.syncedSettled++;
+    out.synced.push(updateTx_(o.id, patch));   // 받은 칸만 바꾼다: 날짜(일시)·사이클·정산·태그·원문은 그대로
+  });
+  return out;
+}
+// 고정 항목 삭제. withTxCycle(사이클)이 오면 그 사이클에 그 항목에서 반영된 거래(취소 아님)도 같이 지운다 → deletedTx: [거래 id]. 안 오면 전과 같다 (거래는 남는다).
+// 고정 항목이 이미 지워져 있어도(상대가 먼저 지움) 남은 반영 거래는 지운다.
+function deleteRecurringSync_(id, withTxCycle) {
+  var cycle = cycleStr_(withTxCycle), gone = null;
+  if (/^\d{4}-\d{2}$/.test(cycle) && id !== undefined && id !== null && id !== '') {
+    gone = [];
+    recurringTx_(id, cycle).map(function (o) { return o.id; }).forEach(function (tid) { if (deleteTx_(tid)) gone.push(tid); });
+  }
+  var out = { deleted: deleteRecurring_(id) };
+  if (gone) out.deletedTx = gone;
+  return out;
 }
 
 // 고정 항목이 이 사이클에서 나가는 날짜. 사이클 시작일(25) 이상이면 시작 달, 아니면 다음 달.
